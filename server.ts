@@ -87,6 +87,8 @@ async function connectPersistence(): Promise<{
   if (!url) return { persistence: null, pool: null, status: 'memory' };
   const pool = new pg.Pool({
     connectionString: url,
+    // Neon strings carry channel_binding=require; node-postgres only honours it via this flag.
+    enableChannelBinding: /[?&]channel_binding=require\b/.test(url),
     max: 5,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 10_000,
