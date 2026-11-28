@@ -1,0 +1,20 @@
+# Render Blueprint: https://render.com/docs/blueprint-spec
+# In Render: New -> Blueprint -> pick this repo. It builds the Dockerfile.
+services:
+  - type: web
+    name: the-forgotten
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "8080"
+      - key: TRUST_PROXY
+        value: "true"
+      # Render is fronted by Cloudflare, which sets the real client IP here.
+      - key: CLIENT_IP_HEADER
+        value: cf-connecting-ip

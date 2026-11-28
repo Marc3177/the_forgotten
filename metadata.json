@@ -1,0 +1,6 @@
+{
+  "name": "The Forgotten — P00 Engine Evaluation & 3D Benchmark",
+  "description": "P00 Engine Evaluation Specification, Moto G62 5G benchmark lab, technical architecture, and playable 3D 30-metre abandoned hospital corridor vertical slice for The Forgotten.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
