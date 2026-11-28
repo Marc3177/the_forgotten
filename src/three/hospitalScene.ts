@@ -81,7 +81,18 @@ export interface HospitalSceneBundle {
     playerZ: number,
     scannedIds: ReadonlySet<string>,
   ) => number; // returns aggregate flicker intensity 0..1 for audio hum
+  /**
+   * 'reduced' switches off the two decorative window moonlight fills so every
+   * lit pixel evaluates two fewer lights. Changing it recompiles shaders once.
+   */
+  setLightBudget: (budget: 'full' | 'reduced') => void;
+  setFlashlightShadowSize: (size: number) => void;
   dispose: () => void;
+}
+
+export interface HospitalSceneOptions {
+  /** Phones/tablets: cheaper texture filtering. */
+  isTouch?: boolean;
 }
 
 function addContactShadow(
@@ -497,8 +508,10 @@ function createStalkingCreature(shadowTex: THREE.CanvasTexture): CreatureRig {
 export function buildHospitalCorridorScene(
   renderer: THREE.WebGLRenderer,
   isSoftwareGl: boolean,
+  options: HospitalSceneOptions = {},
 ): HospitalSceneBundle {
   const scene = new THREE.Scene();
+  const decorativeFillLights: THREE.PointLight[] = [];
   scene.background = new THREE.Color(0x07090b);
   scene.fog = new THREE.FogExp2(0x07090b, 0.068);
 
@@ -509,7 +522,9 @@ export function buildHospitalCorridorScene(
   scene.environmentIntensity = 0.24;
   pmrem.dispose();
 
-  const textures = createHospitalTextures(renderer.capabilities.getMaxAnisotropy());
+  // 16× anisotropic filtering costs memory bandwidth mobile GPUs don't have; 4× is plenty there.
+  const maxAnisotropy = renderer.capabilities.getMaxAnisotropy();
+  const textures = createHospitalTextures(options.isTouch ? Math.min(4, maxAnisotropy) : maxAnisotropy);
 
   // Shared PBR Materials
   const wallMat = new THREE.MeshStandardMaterial({
@@ -718,6 +733,7 @@ export function buildHospitalCorridorScene(
     const moonSpill = new THREE.PointLight(0x5279a8, 1.55, 6.8, 1.85);
     moonSpill.position.set(-0.65, 0.15, 0);
     winGroup.add(moonSpill);
+    decorativeFillLights.push(moonSpill);
 
     scene.add(winGroup);
   }
@@ -1577,6 +1593,17 @@ export function buildHospitalCorridorScene(
     applyParanormalAtmosphere,
     applyP06MissionState,
     updateAtmosphere,
+    setLightBudget: (budget) => {
+      for (const light of decorativeFillLights) light.visible = budget === 'full';
+    },
+    setFlashlightShadowSize: (size) => {
+      const shadow = flashlight.shadow;
+      if (shadow.mapSize.width === size) return;
+      shadow.mapSize.set(size, size);
+      // The existing render target has the old size; three.js recreates it on next render.
+      shadow.map?.dispose();
+      shadow.map = null;
+    },
     dispose,
   };
 }

@@ -1,5 +1,8 @@
 @import "tailwindcss";
 
+/* Landscape phones: very little vertical room for HUD panels. */
+@custom-variant short (@media (max-height: 520px));
+
 @theme {
   --font-display: "Barlow Condensed", ui-sans-serif, system-ui, sans-serif;
   --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
@@ -20,6 +23,20 @@
     background-color: #090A0C;
     color: #E6E4DF;
     letter-spacing: 0.01em;
+  }
+
+  /* Phones: no double-tap zoom delay on controls, no grey tap flash. */
+  button,
+  [role='button'],
+  [role='application'] {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* While a run is live, block pull-to-refresh and overscroll bounce. */
+  body[data-state='playing'],
+  body[data-state='paused'] {
+    overscroll-behavior: none;
   }
 
   h1, h2, h3, .font-display {

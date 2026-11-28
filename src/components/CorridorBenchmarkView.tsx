@@ -94,6 +94,15 @@ import {
 } from '../data/p09ExpansionData';
 import { calculateSpatialVoiceAttenuation } from '../utils/p07Logic';
 import { buildHospitalCorridorScene, type HospitalSceneBundle } from '../three/hospitalScene';
+import {
+  DynamicResolution,
+  defaultTierFor,
+  detectDeviceProfile,
+  maxPixelRatio,
+  shadowMapSizeFor,
+  targetFrameMsFor,
+  type DeviceProfile,
+} from '../utils/mobilePerf';
 import { HorrorAudioEngine } from '../audio/horrorAudio';
 
 type GamePhase = 'title' | 'playing' | 'paused' | 'victory' | 'defeat';
@@ -166,6 +175,14 @@ interface CorridorBenchmarkViewProps {
   initialTouchEnabled?: boolean;
   coopRoomCode?: string | null;
   coopCallsign?: string;
+}
+
+/** HUD fields are all primitives, so a shallow comparison detects real changes. */
+function isSameHudSnapshot(a: HudSnapshot, b: HudSnapshot): boolean {
+  for (const key of Object.keys(b) as (keyof HudSnapshot)[]) {
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
 }
 
 const INITIAL_HUD: HudSnapshot = {
@@ -255,21 +272,36 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
   coopCallsign = 'ALPHA-1',
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
+  const [deviceProfile] = useState<DeviceProfile>(detectDeviceProfile);
+  const dynamicResRef = useRef<DynamicResolution | null>(null);
   const [phase, setPhase] = useState<GamePhase>(autostart ? 'playing' : 'title');
-  const [qualityTier, setQualityTier] = useState<QualityTierId>(p01Render.activeTier);
+  const [qualityTier, setQualityTier] = useState<QualityTierId>(() =>
+    defaultTierFor(deviceProfile, p01Render.activeTier),
+  );
   const [visionMode, setVisionMode] = useState<VisionMode>('standard');
   const [muted, setMuted] = useState(false);
-  const [dockCollapsed, setDockCollapsed] = useState(false);
+  // Phones start with the settings dock tucked away so it cannot cover the thumb controls.
+  const [dockCollapsed, setDockCollapsed] = useState(deviceProfile.isTouch);
+  // Phones get the on-screen controls automatically; there is no keyboard to fall back on.
   const [showTouchPad, setShowTouchPad] = useState(
-    initialTouchEnabled || p01Controls.autoTouchIn3D,
+    initialTouchEnabled || p01Controls.autoTouchIn3D || deviceProfile.isTouch,
   );
-  const [stickKnob, setStickKnob] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  // The stick knob moves via direct DOM updates: a React state update per
+  // pointermove would re-render this whole view 60–120 times a second.
+  const stickKnobRef = useRef<HTMLDivElement | null>(null);
+  const setStickKnob = useCallback((pos: { x: number; y: number }) => {
+    const el = stickKnobRef.current;
+    if (el) el.style.transform = `translate(${pos.x * 38}px, ${pos.y * 38}px)`;
+  }, []);
   const [webglError, setWebglError] = useState<string | null>(null);
   const [hud, setHud] = useState<HudSnapshot>({
     ...INITIAL_HUD,
     downedActive: p06MissionConfig.enableDownedRescue,
     downedBleedoutSec: p06MissionConfig.bleedoutWindowSec,
   });
+  // Mirrors what is on screen so the frame loop can skip no-op HUD updates.
+  const hudRef = useRef(hud);
+  hudRef.current = hud;
   const [coopHud, setCoopHud] = useState<{
     connected: boolean;
     squadCount: number;
@@ -490,6 +522,20 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
   }, []);
 
   const startBenchmark = useCallback(() => {
+    // On phones, the browser's address bar eats a third of a landscape screen.
+    // Starting a run is a user gesture, so it may enter fullscreen and lock
+    // landscape. Both are best-effort; unsupported browsers just keep playing.
+    if (deviceProfile.isTouch && !document.fullscreenElement) {
+      const root = document.documentElement;
+      root
+        .requestFullscreen?.({ navigationUI: 'hide' })
+        .then(() =>
+          (screen.orientation as ScreenOrientation & { lock?: (o: string) => Promise<void> })
+            .lock?.('landscape')
+            .catch(() => undefined),
+        )
+        .catch(() => undefined);
+    }
     resetRunState();
     audioRef.current?.start();
     document.body.dataset.state = 'playing';
@@ -497,7 +543,7 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
     if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
     }
-  }, [resetRunState]);
+  }, [resetRunState, deviceProfile]);
 
   const togglePause = useCallback(() => {
     setPhase((prev) => {
@@ -704,24 +750,46 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
     }
   }, []);
 
-  const applyQualityPreset = useCallback((tierId: QualityTierId) => {
-    setQualityTier(tierId);
-    const tier = QUALITY_TIERS.find((t) => t.id === tierId) ?? QUALITY_TIERS[1];
+  const qualityTierRef = useRef<QualityTierId>(qualityTier);
+
+  /** Render resolution = device cap × tier scale × adaptive scale. */
+  const applyRenderScale = useCallback(() => {
     const renderer = rendererRef.current;
-    const bundle = sceneBundleRef.current;
-    if (renderer) {
-      const baseDpr = isSoftwareGlRef.current ? 1 : Math.min(window.devicePixelRatio, 2);
-      renderer.setPixelRatio(Math.max(0.65, baseDpr * tier.renderScale));
-    }
-    if (bundle) {
-      if (bundle.scene.fog instanceof THREE.FogExp2) {
-        bundle.scene.fog.density = tier.fogDensity;
+    if (!renderer) return;
+    const tier = QUALITY_TIERS.find((t) => t.id === qualityTierRef.current) ?? QUALITY_TIERS[1];
+    const adaptive = dynamicResRef.current?.current ?? 1;
+    const ratio = maxPixelRatio(deviceProfile, isSoftwareGlRef.current) * tier.renderScale * adaptive;
+    renderer.setPixelRatio(Math.max(0.5, Number(ratio.toFixed(3))));
+  }, [deviceProfile]);
+
+  const applyQualityPreset = useCallback(
+    (tierId: QualityTierId) => {
+      setQualityTier(tierId);
+      qualityTierRef.current = tierId;
+      const tier = QUALITY_TIERS.find((t) => t.id === tierId) ?? QUALITY_TIERS[1];
+      // A manual tier choice resets adaptive scaling to that tier's full resolution.
+      if (!dynamicResRef.current) {
+        dynamicResRef.current = new DynamicResolution({ targetMs: targetFrameMsFor(tierId) });
+      } else {
+        dynamicResRef.current.reset(1, targetFrameMsFor(tierId));
       }
-      if (!isSoftwareGlRef.current) {
-        bundle.flashlight.castShadow = tierId !== 'low';
+      applyRenderScale();
+      const bundle = sceneBundleRef.current;
+      if (bundle) {
+        if (bundle.scene.fog instanceof THREE.FogExp2) {
+          bundle.scene.fog.density = tier.fogDensity;
+        }
+        if (!isSoftwareGlRef.current) {
+          bundle.flashlight.castShadow = tierId !== 'low';
+          bundle.setFlashlightShadowSize(shadowMapSizeFor(tier.shadowMapSize, deviceProfile));
+        }
+        // Decorative window fill lights are the first thing to go on weaker budgets.
+        const reduced = tierId === 'low' || (deviceProfile.isTouch && tierId === 'medium');
+        bundle.setLightBudget(reduced ? 'reduced' : 'full');
       }
-    }
-  }, []);
+    },
+    [applyRenderScale, deviceProfile],
+  );
 
   // Mirror state machine to document.body.dataset.state
   useEffect(() => {
@@ -968,7 +1036,8 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
     let renderer: THREE.WebGLRenderer;
     try {
       renderer = new THREE.WebGLRenderer({
-        antialias: !isSoftwareGl,
+        // At phone pixel densities MSAA buys little visually but costs fill rate.
+        antialias: !isSoftwareGl && !deviceProfile.isTouch,
         powerPreference: 'high-performance',
       });
     } catch {
@@ -979,13 +1048,16 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.15;
-    renderer.setPixelRatio(isSoftwareGl ? 0.72 : Math.min(window.devicePixelRatio, 2) * 0.8);
+    renderer.setPixelRatio(isSoftwareGl ? 0.72 : maxPixelRatio(deviceProfile, false) * 0.8);
     renderer.shadowMap.enabled = !isSoftwareGl;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    // Soft PCF takes many more shadow-map samples per pixel; plain PCF is far cheaper on phones.
+    renderer.shadowMap.type = deviceProfile.isTouch ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
     renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
     renderer.domElement.style.display = 'block';
     renderer.domElement.style.width = '100%';
     renderer.domElement.style.height = '100%';
+    // Stop the browser from scrolling or pinch-zooming when a thumb drags to look around.
+    renderer.domElement.style.touchAction = 'none';
     renderer.domElement.dataset.testid = 'corridor-webgl-canvas';
     container.appendChild(renderer.domElement);
     rendererRef.current = renderer;
@@ -998,7 +1070,9 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
     );
     camera.rotation.order = 'YXZ';
 
-    const bundle = buildHospitalCorridorScene(renderer, isSoftwareGl);
+    const bundle = buildHospitalCorridorScene(renderer, isSoftwareGl, {
+      isTouch: deviceProfile.isTouch,
+    });
     bundle.applyP02Lighting(p02LightingRef.current);
     bundle.applyP06MissionState({
       clues: simRef.current.seededClues,
@@ -1007,6 +1081,8 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
       downedTeammate: simRef.current.downedTeammate,
     });
     sceneBundleRef.current = bundle;
+    // Apply the starting tier's resolution, shadows and light budget before the first frame.
+    applyQualityPreset(qualityTierRef.current);
 
     const audio = new HorrorAudioEngine();
     audio.applyMix(p02AudioRef.current);
@@ -1016,18 +1092,31 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
       renderer.compile(bundle.scene, camera);
     }
 
-    // Drag-to-look & optional pointer lock on canvas
+    // Drag-to-look & optional pointer lock on canvas. Only the pointer that
+    // started the drag steers the camera, so on phones the left thumb on the
+    // joystick never mixes into the right thumb's look swipe.
     let dragging = false;
+    let dragPointerId: number | null = null;
     let lastMouseX = 0;
     let lastMouseY = 0;
 
     const onPointerDown = (e: PointerEvent) => {
       if (phaseRef.current !== 'playing') return;
+      if (dragging) return;
       dragging = true;
+      dragPointerId = e.pointerId;
       lastMouseX = e.clientX;
       lastMouseY = e.clientY;
+      if (e.pointerType !== 'mouse') {
+        try {
+          renderer.domElement.setPointerCapture(e.pointerId);
+        } catch {
+          // Pointer already gone (very fast tap); dragging still works without capture.
+        }
+      }
     };
     const onPointerMove = (e: PointerEvent) => {
+      if (dragging && e.pointerId !== dragPointerId) return;
       if (phaseRef.current !== 'playing') return;
       const sens = p01ControlsRef.current.lookSensitivity;
       const ySign = p01ControlsRef.current.invertLookY ? 1 : -1;
@@ -1051,8 +1140,10 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
         );
       }
     };
-    const onPointerUp = () => {
+    const onPointerUp = (e: PointerEvent) => {
+      if (dragPointerId !== null && e.pointerId !== dragPointerId) return;
       dragging = false;
+      dragPointerId = null;
     };
 
     const onContextLost = (e: Event) => {
@@ -1063,6 +1154,7 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
     renderer.domElement.addEventListener('webglcontextlost', onContextLost);
 
     const resizeObserver = new ResizeObserver(() => {
@@ -1085,6 +1177,11 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
     let lastHudPushMs = 0;
     let lastCoopSendMs = 0;
     let tourElapsed = 0;
+    // Each HUD push re-renders this whole view; phones get 4 Hz instead of 8 Hz,
+    // and unchanged snapshots are skipped entirely.
+    const hudIntervalMs = deviceProfile.isTouch ? 250 : 125;
+    const backgroundColor = new THREE.Color(0x07090b);
+    bundle.scene.background = backgroundColor;
 
     function afterDraw(cb: () => void) {
       const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -1118,20 +1215,27 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
         currentFrameMs = Number((fpsAccumMs / fpsAccumFrames).toFixed(1));
         fpsAccumFrames = 0;
         fpsAccumMs = 0;
+        // Adaptive resolution. Skip hidden tabs and stalls (tab switches, GC
+        // pauses), which would otherwise read as a slow GPU.
+        if (!isSoftwareGl && !document.hidden && currentFrameMs < 250) {
+          const changed = dynamicResRef.current?.update(currentFrameMs, nowMs);
+          if (changed != null) applyRenderScale();
+        }
       }
 
       const s = simRef.current;
       const curPhase = phaseRef.current;
 
       // Update tone mapping / lighting tint for Night Vision & Thermal optical modes
+      // (mutates one Color instead of allocating a new one every frame).
       const activeP02 = p02LightingRef.current;
       if (visionRef.current === 'nvg') {
         renderer.toneMappingExposure = 1.85;
-        bundle.scene.background = new THREE.Color(0x06140c);
+        backgroundColor.setHex(0x06140c);
         if (bundle.scene.fog instanceof THREE.FogExp2) bundle.scene.fog.color.setHex(0x06140c);
       } else if (visionRef.current === 'thermal') {
         renderer.toneMappingExposure = 1.45;
-        bundle.scene.background = new THREE.Color(0x090b1a);
+        backgroundColor.setHex(0x090b1a);
         if (bundle.scene.fog instanceof THREE.FogExp2) bundle.scene.fog.color.setHex(0x090b1a);
       } else {
         const expMap =
@@ -1144,7 +1248,7 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
         const blackoutScale = expEv.id === 'blackout_solstice' ? 0.78 : 1.0;
         renderer.toneMappingExposure =
           activeP02.exposure * expMap.atmosphere.exposureMult * blackoutScale;
-        bundle.scene.background = new THREE.Color(fogHex);
+        backgroundColor.setHex(fogHex);
         if (bundle.scene.fog instanceof THREE.FogExp2) bundle.scene.fog.color.setHex(fogHex);
       }
 
@@ -1620,7 +1724,7 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
         }
 
         // Throttled HUD snapshot update (<= 8Hz)
-        if (nowMs - lastHudPushMs >= 125) {
+        if (nowMs - lastHudPushMs >= hudIntervalMs) {
           lastHudPushMs = nowMs;
           const nearBreakerNode = !s.stealth.isHiding
             ? findNearestUnflippedBreaker(s.px, s.pz, s.flippedBreakers, 2.4)
@@ -1643,7 +1747,7 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
               ? findNearestHidingSpot(s.px, s.pz, 2.2)?.label ?? null
               : null;
 
-          setHud({
+          const nextHud: HudSnapshot = {
             fps: currentFps,
             frameMs: currentFrameMs,
             drawCalls: renderer.info.render.calls,
@@ -1701,7 +1805,10 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
                   : voiceSample.channelMode === 'proximity_clear'
                     ? `PROX · CLEAR (${voiceSample.distanceMeters.toFixed(0)}m)`
                     : 'PROX · OUT OF RANGE',
-          });
+          };
+          if (!isSameHudSnapshot(hudRef.current, nextHud)) {
+            setHud(nextHud);
+          }
         }
         // Stream local transform to P04 authoritative WebSocket server (~15Hz)
         const ws = coopWsRef.current;
@@ -1758,6 +1865,7 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       audio.dispose();
       bundle.dispose();
@@ -2070,7 +2178,7 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
           )}
 
           {/* Top-Left Diegetic Investigator Vitals & EMF Meter */}
-          <div className="fixed top-4 left-4 z-20 bg-[#0B0D10]/85 border border-[#242830] px-4 py-3 min-w-[244px]">
+          <div className="fixed top-4 left-4 z-20 bg-[#0B0D10]/85 border border-[#242830] px-4 py-3 min-w-[244px] origin-top-left short:top-2 short:left-2 short:scale-[0.82]">
             <div className="flex items-baseline justify-between gap-4">
               <span className="font-display text-lg font-semibold tracking-wide text-[#F0EDE6]">
                 {hud.zoneLabel}
@@ -2140,7 +2248,7 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
             </div>
 
             {/* P05 Acoustic Decibel & Zero-Wallhack LOS Status */}
-            <div className="mt-2 pt-2 border-t border-[#1D2129] flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums">
+            <div className="mt-2 pt-2 border-t border-[#1D2129] flex short:hidden items-center justify-between gap-2 font-mono text-[11px] tabular-nums">
               <span className="text-[#9AA1AC]">
                 Noise <strong className="text-[#E6E4DF]">{hud.noiseDb} dB</strong>
               </span>
@@ -2223,7 +2331,7 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
 
             {/* P07 Spatial Voice & Walkie-Talkie Link */}
             <div
-              className="mt-2 pt-2 border-t border-[#1D2129] flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums"
+              className="mt-2 pt-2 border-t border-[#1D2129] flex short:hidden items-center justify-between gap-2 font-mono text-[11px] tabular-nums"
               data-testid="p07-voice-hud"
             >
               <span className="inline-flex items-center gap-1 text-[#9AA1AC]">
@@ -2345,7 +2453,7 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
           {/* P01 Android Landscape Dual-Thumb Analog Touch Controls */}
           {showTouchPad && (
             <div
-              className="pointer-events-auto fixed bottom-24 flex items-end justify-between"
+              className={`pointer-events-auto fixed flex items-end justify-between ${dockCollapsed ? 'bottom-12' : 'bottom-24'}`}
               style={{
                 left: `${p01Controls.safeAreaInsetPx}px`,
                 right: `${p01Controls.safeAreaInsetPx}px`,
@@ -2402,10 +2510,8 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
                   }}
                 />
                 <div
+                  ref={stickKnobRef}
                   className="absolute w-9 h-9 rounded-full bg-[#D99B43] border-2 border-[#090A0C] pointer-events-none"
-                  style={{
-                    transform: `translate(${stickKnob.x * 38}px, ${stickKnob.y * 38}px)`,
-                  }}
                 />
               </div>
 
