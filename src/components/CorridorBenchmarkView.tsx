@@ -748,6 +748,8 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
   }, []);
 
   const triggerEvidenceScan = useCallback(() => {
+    // Interactions only count during a live run (not on pause or end screens).
+    if (phaseRef.current !== 'playing') return;
     const s = simRef.current;
 
     // 1. If currently hiding inside a locker or under-bed shelter, E exits cleanly
@@ -885,6 +887,42 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
     },
     [applyRenderScale, deviceProfile],
   );
+
+  // Development-only test hook for scripted end-to-end runs. `import.meta.env.DEV`
+  // is false in production builds, so Vite strips this block entirely.
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    const w = window as unknown as { __forgottenTest?: unknown };
+    w.__forgottenTest = {
+      sim: () => simRef.current,
+      phase: () => phaseRef.current,
+      teleport: (x: number, z: number, yaw = simRef.current.yaw) => {
+        Object.assign(simRef.current, { px: x, pz: z, yaw });
+      },
+      /** Parks the creature at the corridor end farthest from the player so a scripted run is not interrupted. */
+      calmCreature: () => {
+        const farZ = simRef.current.pz < -15 ? -6.8 : -27.5;
+        Object.assign(simRef.current.creature, {
+          x: 0,
+          z: farZ,
+          targetX: 0,
+          targetZ: farZ,
+          mode: 'patrol',
+          alertness: 0,
+          patrolDir: farZ < -15 ? -1 : 1,
+        });
+      },
+      use: () => triggerEvidenceScan(),
+      holdUse: (held: boolean) => {
+        uiHoldRescueRef.current = held;
+      },
+      vision: (tool: 'nvg' | 'thermal') => toggleVisionTool(tool),
+      cell: () => rechargeSupplyCells(),
+    };
+    return () => {
+      delete w.__forgottenTest;
+    };
+  }, [triggerEvidenceScan, toggleVisionTool, rechargeSupplyCells]);
 
   // Mirror state machine to document.body.dataset.state
   useEffect(() => {

@@ -200,9 +200,11 @@ export function stepToolBatteries(
       : clamp(current.thermal + 0.35 * dt, 0, 100);
 
   return {
-    flashlight: Number(nextFlashlight.toFixed(2)),
-    nvg: Number(nextNvg.toFixed(2)),
-    thermal: Number(nextThermal.toFixed(2)),
+    // Keep full precision: per-frame changes at 60 FPS are far below 0.01 and
+    // rounding here would freeze drain and recharge. Round only for display.
+    flashlight: nextFlashlight,
+    nvg: nextNvg,
+    thermal: nextThermal,
     emf: 100,
   };
 }
@@ -229,7 +231,7 @@ export function stepDownedRescue(
     }
     return {
       ...state,
-      rescueProgressPct: Number(nextProgress.toFixed(1)),
+      rescueProgressPct: nextProgress,
     };
   }
 
@@ -246,8 +248,9 @@ export function stepDownedRescue(
 
   return {
     ...state,
-    bleedoutRemainingSec: Number(nextBleedout.toFixed(1)),
-    rescueProgressPct: Number(Math.max(0, state.rescueProgressPct - dt * 12).toFixed(1)),
+    // No rounding: at 60 FPS each frame removes ~0.016 s, which toFixed(1) would undo.
+    bleedoutRemainingSec: nextBleedout,
+    rescueProgressPct: Math.max(0, state.rescueProgressPct - dt * 12),
   };
 }
 

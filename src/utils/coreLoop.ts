@@ -173,7 +173,9 @@ export function planObjectives(p: RunProgress): { items: ObjectiveItem[]; target
       done: breakersLeft.length === 0,
     },
   ];
-  if (p.rescue.active) {
+  // The game flags a teammate inactive once rescued or lost, so keep showing the
+  // outcome rather than dropping the line.
+  if (p.rescue.active || p.rescue.rescued || p.rescue.lost) {
     items.push({
       id: 'rescue',
       label: p.rescue.rescued

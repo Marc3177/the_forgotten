@@ -13,7 +13,13 @@ import {
   sanityEffects,
   type RunProgress,
 } from './coreLoop.ts';
-import { generateSeededContractClues } from './p06Logic.ts';
+import {
+  createInitialDownedTeammate,
+  generateSeededContractClues,
+  stepDownedRescue,
+  stepToolBatteries,
+} from './p06Logic.ts';
+import { INITIAL_P06_MISSION_CONFIG } from '../data/p06MissionData.ts';
 import { evaluateSensoryPerception, stepP05CreatureAi } from './p05Logic.ts';
 import type { CreatureSimState } from './benchmarkLogic.ts';
 
@@ -132,4 +138,33 @@ test('difficulty speed and sanity drift reach the creature AI', () => {
     h = stepP05CreatureAi(h, 0, -2, sheltered, INITIAL_P05_AI_CONFIG, 1, { extraAlertnessPerSec: 0.12 }).creature;
   }
   assert.equal(h.mode, 'patrol');
+});
+
+test('timers and batteries really change at 60 FPS (no per-frame rounding freeze)', () => {
+  let downed = { ...createInitialDownedTeammate(INITIAL_P06_MISSION_CONFIG), bleedoutRemainingSec: 90 };
+  let batteries = { flashlight: 50, nvg: 50, thermal: 50, emf: 100 };
+  for (let i = 0; i < 600; i++) {
+    downed = stepDownedRescue(downed, 20, false, INITIAL_P06_MISSION_CONFIG, 1 / 60);
+    batteries = stepToolBatteries(batteries, { flashlightOn: false, visionMode: 'standard' }, INITIAL_P06_MISSION_CONFIG, 1 / 60);
+  }
+  // 10 s of real time at 60 FPS.
+  assert.ok(Math.abs(downed.bleedoutRemainingSec - 80) < 0.01, `bleedout ${downed.bleedoutRemainingSec}`);
+  assert.ok(batteries.flashlight > 50.5, `flashlight recharge ${batteries.flashlight}`);
+  assert.ok(batteries.nvg > 52, `nvg recharge ${batteries.nvg}`);
+});
+
+test('the rescue line stays on the checklist after the teammate is saved or lost', () => {
+  let saved = createInitialDownedTeammate(INITIAL_P06_MISSION_CONFIG);
+  for (let i = 0; i < 400 && !saved.rescued; i++) {
+    saved = stepDownedRescue(saved, 0.5, true, INITIAL_P06_MISSION_CONFIG, 1 / 60);
+  }
+  assert.ok(saved.rescued && !saved.active, 'step function marks a rescued teammate inactive');
+  const afterSave = planObjectives(progress({ rescue: saved }));
+  const line = afterSave.items.find((i) => i.id === 'rescue');
+  assert.ok(line?.done && line.label.includes('stabilised'), JSON.stringify(line));
+  assert.notEqual(afterSave.target?.id, 'rescue');
+
+  const lost = { ...saved, rescued: false, lost: true };
+  const afterLoss = planObjectives(progress({ rescue: lost }));
+  assert.ok(afterLoss.items.find((i) => i.id === 'rescue')?.failed);
 });
