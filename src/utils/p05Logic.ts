@@ -83,6 +83,40 @@ export function hasCorridorLineOfSight(
   return true;
 }
 
+/** True when vector (vx, vz) lies within halfAngleRad of the facing direction. */
+export function isWithinCone(
+  facingX: number,
+  facingZ: number,
+  vx: number,
+  vz: number,
+  halfAngleRad: number,
+): boolean {
+  const fLen = Math.hypot(facingX, facingZ);
+  const vLen = Math.hypot(vx, vz);
+  if (fLen < 1e-6 || vLen < 1e-6) return true;
+  const cos = (facingX * vx + facingZ * vz) / (fLen * vLen);
+  return cos >= Math.cos(halfAngleRad);
+}
+
+/** Where the creature is looking: along its patrol, or toward what it is chasing. */
+export function creatureFacing(state: CreatureSimState): { x: number; z: number } {
+  if (state.mode !== 'patrol') {
+    const dx = state.targetX - state.x;
+    const dz = state.targetZ - state.z;
+    if (Math.hypot(dx, dz) > 0.2) return { x: dx, z: dz };
+  }
+  return { x: 0, z: state.patrolDir };
+}
+
+export interface CreatureTuning {
+  /** Multiplies patrol, investigate and hunt speeds (difficulty). */
+  speedMult?: number;
+  /** Half-angle of the forward sight cone; omit for all-round vision. */
+  viewConeHalfAngleRad?: number;
+  /** Extra alertness per second toward the player (e.g. when sanity collapses). */
+  extraAlertnessPerSec?: number;
+}
+
 export function evaluateSensoryPerception(
   creatureX: number,
   creatureZ: number,
@@ -96,6 +130,7 @@ export function evaluateSensoryPerception(
     gaspTriggered: boolean;
   },
   config: P05AiConfig,
+  sightCone?: { facingX: number; facingZ: number; halfAngleRad: number },
 ): SensoryStimulusBreakdown {
   const distanceMeters = Math.hypot(playerX - creatureX, playerZ - creatureZ);
   const clearRay = hasCorridorLineOfSight(creatureX, creatureZ, playerX, playerZ);
@@ -134,7 +169,19 @@ export function evaluateSensoryPerception(
 
   // Direct visual contact: crouch reduces silhouette signature slightly at long range
   const crouchMul = options.activity === 'crouch_walk' || options.activity === 'idle' ? 0.78 : 1.0;
-  const sightChannel = hasLineOfSight
+  // Optional forward view cone: the creature cannot see a player behind it,
+  // except at arm's length where it would sense them anyway.
+  const inSightCone =
+    !sightCone ||
+    distanceMeters <= 2.5 ||
+    isWithinCone(
+      sightCone.facingX,
+      sightCone.facingZ,
+      playerX - creatureX,
+      playerZ - creatureZ,
+      sightCone.halfAngleRad,
+    );
+  const sightChannel = hasLineOfSight && inSightCone
     ? clamp((1 - distanceMeters / config.visionRangeMeters) * crouchMul, 0, 1)
     : 0;
 
@@ -239,7 +286,10 @@ export function stepP05CreatureAi(
   },
   config: P05AiConfig,
   dt: number,
+  tuning: CreatureTuning = {},
 ): P05CreatureStepResult {
+  const speedMult = tuning.speedMult ?? 1;
+  const facing = creatureFacing(state);
   const stimulus = evaluateSensoryPerception(
     state.x,
     state.z,
@@ -247,6 +297,9 @@ export function stepP05CreatureAi(
     playerZ,
     options,
     config,
+    tuning.viewConeHalfAngleRad !== undefined
+      ? { facingX: facing.x, facingZ: facing.z, halfAngleRad: tuning.viewConeHalfAngleRad }
+      : undefined,
   );
 
   const decay = options.isHiding
@@ -257,9 +310,14 @@ export function stepP05CreatureAi(
       ? 0.32
       : 0.2;
 
+  // Sanity drift keeps it from calming down; only hiding with breath held breaks the pull.
+  const shelteredFromDrift = options.isHiding && options.holdingBreath;
+  const drift = shelteredFromDrift ? 0 : (tuning.extraAlertnessPerSec ?? 0) * dt;
+  const calmDown = drift > 0 ? 0 : decay * dt;
   const nextAlertness = clamp(
     state.alertness +
-      (stimulus.combinedStimulus > 0.08 ? stimulus.combinedStimulus * dt : -decay * dt),
+      (stimulus.combinedStimulus > 0.08 ? stimulus.combinedStimulus * dt : -calmDown) +
+      drift,
     0,
     1,
   );
@@ -276,7 +334,7 @@ export function stepP05CreatureAi(
   let navRecovered = false;
 
   if (mode === 'patrol') {
-    const speed = 1.4;
+    const speed = 1.4 * speedMult;
     x += (0 - x) * Math.min(1, dt * 2.5);
     z += patrolDir * speed * dt;
     if (z > -6.8) {
@@ -289,12 +347,13 @@ export function stepP05CreatureAi(
     targetX = 0;
     targetZ = z;
   } else {
-    // Only update last-known target when a real sensory stimulus is detected (no omniscient wallhack tracking)
-    if (stimulus.combinedStimulus > 0.12) {
+    // Only update last-known target when a real sensory stimulus is detected (no omniscient wallhack tracking).
+    // A collapsing mind also draws it toward the player (sanity drift).
+    if (stimulus.combinedStimulus > 0.12 || drift > 0) {
       targetX = Math.abs(playerX) < 1.85 ? playerX : clamp(playerX, -1.35, 1.35);
       targetZ = clamp(playerZ, -28.5, -2.2);
     }
-    const speed = mode === 'hunt' ? 2.9 : 2.0;
+    const speed = (mode === 'hunt' ? 2.9 : 2.0) * speedMult;
     const dx = targetX - x;
     const dz = targetZ - z;
     const len = Math.hypot(dx, dz) || 1;

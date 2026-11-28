@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import {
   ArrowLeft,
@@ -103,6 +103,22 @@ import {
   targetFrameMsFor,
   type DeviceProfile,
 } from '../utils/mobilePerf';
+import {
+  SANITY_WARNING_THRESHOLD,
+  SCAN_DURATION_SEC,
+  canReadEvidence,
+  getDifficulty,
+  newRunSeed,
+  planObjectives,
+  relativeBearing,
+  requiredToolFor,
+  sanityEffects,
+  toolLabel,
+  DIFFICULTIES,
+  type DifficultyId,
+  type ObjectiveItem,
+  type ScanTool,
+} from '../utils/coreLoop';
 import { HorrorAudioEngine } from '../audio/horrorAudio';
 
 type GamePhase = 'title' | 'playing' | 'paused' | 'victory' | 'defeat';
@@ -158,6 +174,19 @@ interface HudSnapshot {
   walkieTransmitting: boolean;
   voiceLinkLabel: string;
   voiceChannelMode: 'proximity_clear' | 'proximity_occluded' | 'walkie_talkie' | 'out_of_range';
+  // Core loop guidance (all primitives so HUD diffing stays shallow)
+  /** 0–100 while a scan is running, else null. */
+  scanProgressPct: number | null;
+  /** Tool the nearby evidence needs, shown when the wrong one is active. */
+  scanNeedsTool: string | null;
+  batteryCells: number;
+  sanityWarning: boolean;
+  /** JSON of ObjectiveItem[]; a string so equality checks stay cheap. */
+  objectivesJson: string;
+  /** Degrees from straight ahead to the next objective (+ = right), or null. */
+  targetBearingDeg: number | null;
+  targetLabel: string | null;
+  targetDistM: number | null;
 }
 
 interface CorridorBenchmarkViewProps {
@@ -233,6 +262,14 @@ const INITIAL_HUD: HudSnapshot = {
   walkieTransmitting: false,
   voiceLinkLabel: `PROX · WALL -${INITIAL_P07_SOCIAL_CONFIG.wallOcclusionDb} dB`,
   voiceChannelMode: 'proximity_occluded',
+  scanProgressPct: null,
+  scanNeedsTool: null,
+  batteryCells: 3,
+  sanityWarning: false,
+  objectivesJson: '[]',
+  targetBearingDeg: null,
+  targetLabel: null,
+  targetDistM: null,
 };
 
 const _fwd = new THREE.Vector3();
@@ -302,6 +339,13 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
   // Mirrors what is on screen so the frame loop can skip no-op HUD updates.
   const hudRef = useRef(hud);
   hudRef.current = hud;
+  const objectives = useMemo<ObjectiveItem[]>(() => {
+    try {
+      return JSON.parse(hud.objectivesJson) as ObjectiveItem[];
+    } catch {
+      return [];
+    }
+  }, [hud.objectivesJson]);
   const [coopHud, setCoopHud] = useState<{
     connected: boolean;
     squadCount: number;
@@ -371,9 +415,18 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
   const keysRef = useRef<Set<string>>(new Set());
   const touchMoveRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const touchTurnRef = useRef<number>(0);
+  const touchSprintRef = useRef<boolean>(false);
   const uiHoldBreathRef = useRef<boolean>(false);
   const uiHoldRescueRef = useRef<boolean>(false);
   const walkieToggleRef = useRef<boolean>(false);
+  // Difficulty chosen on the title screen; the P06 "insanity" tier maps to Blackout.
+  const [difficultyId, setDifficultyId] = useState<DifficultyId>(() =>
+    p06MissionConfig.difficulty === 'insanity'
+      ? 'blackout'
+      : getDifficulty(p06MissionConfig.difficulty).id,
+  );
+  const difficultyRef = useRef<DifficultyId>(difficultyId);
+  difficultyRef.current = difficultyId;
 
   const simRef = useRef({
     px: 0,
@@ -428,6 +481,9 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
       targetX: 0,
       targetZ: -21.5,
     } as CreatureSimState,
+    batteryCells: getDifficulty(difficultyId).batteryCells,
+    scan: null as { id: string; progress: number } | null,
+    scanBlocked: null as { tool: ScanTool; untilSec: number } | null,
   });
 
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
@@ -436,8 +492,13 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
 
   const resetRunState = useCallback(() => {
     const cfg = p06ConfigRef.current;
-    const seededClues = generateSeededContractClues(cfg.contractSeed);
-    const downedTeammate = createInitialDownedTeammate(cfg);
+    const difficulty = getDifficulty(difficultyRef.current);
+    // A fresh seed every run, so clue rooms, spots and evidence types change.
+    const seededClues = generateSeededContractClues(newRunSeed(cfg.contractSeed));
+    const downedTeammate = {
+      ...createInitialDownedTeammate(cfg),
+      bleedoutRemainingSec: difficulty.bleedoutSec,
+    };
     const flippedBreakers = new Set<string>();
     simRef.current = {
       px: 0,
@@ -492,10 +553,14 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
         targetX: 0,
         targetZ: -21.5,
       },
+      batteryCells: difficulty.batteryCells,
+      scan: null,
+      scanBlocked: null,
     };
     keysRef.current.clear();
     touchMoveRef.current = { x: 0, y: 0 };
     touchTurnRef.current = 0;
+    touchSprintRef.current = false;
     uiHoldBreathRef.current = false;
     uiHoldRescueRef.current = false;
     walkieToggleRef.current = false;
@@ -571,7 +636,17 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
     setHud((prev) => ({ ...prev, flashlightOn: simRef.current.flashlightOn }));
   }, []);
 
+  const toggleVisionTool = useCallback((tool: 'nvg' | 'thermal') => {
+    setVisionMode((v) => {
+      if (v === tool) return 'standard';
+      return simRef.current.batteries[tool] > 1 ? tool : 'standard';
+    });
+  }, []);
+
   const rechargeSupplyCells = useCallback(() => {
+    // Spare cells are limited per run (by difficulty); each one refills every tool.
+    if (simRef.current.batteryCells <= 0) return;
+    simRef.current.batteryCells -= 1;
     simRef.current.batteries = {
       flashlight: 100,
       nvg: 100,
@@ -584,6 +659,25 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
       batteryFlashlight: 100,
       batteryNvg: 100,
       batteryThermal: 100,
+      batteryCells: simRef.current.batteryCells,
+    }));
+  }, []);
+
+  /** Called by the frame loop when a scan has been held long enough. */
+  const completeEvidenceScan = useCallback((clueId: string) => {
+    const s = simRef.current;
+    s.scan = null;
+    if (s.scannedIds.has(clueId)) return;
+    s.scannedIds.add(clueId);
+    audioRef.current?.playScanConfirm();
+    if (coopWsRef.current && coopWsRef.current.readyState === WebSocket.OPEN) {
+      coopWsRef.current.send(JSON.stringify({ type: 'anomaly:scan', anomalyId: clueId }));
+    }
+    setHud((prev) => ({
+      ...prev,
+      scannedCount: s.scannedIds.size,
+      canScanLabel: null,
+      scanProgressPct: null,
     }));
   }, []);
 
@@ -708,18 +802,19 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
       s.seededClues,
     );
     if (emf.nearestUnscannedId && emf.nearestUnscannedDist < 2.6) {
-      s.scannedIds.add(emf.nearestUnscannedId);
-      audioRef.current?.playScanConfirm();
-      if (coopWsRef.current && coopWsRef.current.readyState === WebSocket.OPEN) {
-        coopWsRef.current.send(
-          JSON.stringify({ type: 'anomaly:scan', anomalyId: emf.nearestUnscannedId }),
-        );
+      const clue = s.seededClues.find((c) => c.id === emf.nearestUnscannedId);
+      if (!clue) return;
+      // Evidence only reads with the right tool; tell the player which one.
+      if (!canReadEvidence(clue.evidenceType, visionRef.current)) {
+        s.scanBlocked = { tool: requiredToolFor(clue.evidenceType), untilSec: s.elapsedSec + 3 };
+        audioRef.current?.playFlashlightClick();
+        return;
       }
-      setHud((prev) => ({
-        ...prev,
-        scannedCount: s.scannedIds.size,
-        canScanLabel: null,
-      }));
+      // Start a scan; the frame loop completes it if the player stays close.
+      if (!s.scan || s.scan.id !== clue.id) {
+        s.scan = { id: clue.id, progress: 0 };
+        s.scanBlocked = null;
+      }
       return;
     }
 
@@ -959,17 +1054,11 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
         e.preventDefault();
       }
       if (code === 'KeyN' && !e.repeat) {
-        setVisionMode((v) => {
-          if (v === 'nvg') return 'standard';
-          return simRef.current.batteries.nvg > 1 ? 'nvg' : 'standard';
-        });
+        toggleVisionTool('nvg');
         return;
       }
       if (code === 'KeyT' && !e.repeat) {
-        setVisionMode((v) => {
-          if (v === 'thermal') return 'standard';
-          return simRef.current.batteries.thermal > 1 ? 'thermal' : 'standard';
-        });
+        toggleVisionTool('thermal');
         return;
       }
       if (code === 'Digit1') applyQualityPreset('low');
@@ -996,6 +1085,7 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
       keysRef.current.clear();
       touchMoveRef.current = { x: 0, y: 0 };
       touchTurnRef.current = 0;
+      touchSprintRef.current = false;
       uiHoldBreathRef.current = false;
       uiHoldRescueRef.current = false;
       if (wasHoldingV && !walkieToggleRef.current) {
@@ -1016,6 +1106,7 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
     };
   }, [
     applyQualityPreset,
+    toggleVisionTool,
     broadcastWalkieState,
     rechargeSupplyCells,
     startBenchmark,
@@ -1307,7 +1398,7 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
 
         const wantsSprint =
           !s.stealth.isHiding &&
-          (keys.has('ShiftLeft') || keys.has('ShiftRight')) &&
+          (keys.has('ShiftLeft') || keys.has('ShiftRight') || touchSprintRef.current) &&
           moveFwd > 0.1 &&
           !s.isCrouching;
         const isSprinting = wantsSprint && s.stamina > 8;
@@ -1383,6 +1474,11 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
 
         const prevCx = s.creature.x;
         const prevCz = s.creature.z;
+        // Difficulty scales the entity's senses and speed; low sanity sharpens
+        // its hearing and, once broken, draws it toward the player.
+        const difficulty = getDifficulty(difficultyRef.current);
+        const mind = sanityEffects(s.sanity);
+        const baseAi = p05AiConfigRef.current;
         const aiStep = stepP05CreatureAi(
           s.creature,
           s.px,
@@ -1394,8 +1490,18 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
             holdingBreath: s.stealth.holdingBreath,
             gaspTriggered: s.stealth.gaspTriggered,
           },
-          p05AiConfigRef.current,
+          {
+            ...baseAi,
+            hearingRadiusMeters: baseAi.hearingRadiusMeters * difficulty.hearingMult * mind.hearingMult,
+            visionRangeMeters: baseAi.visionRangeMeters * difficulty.sightMult,
+            flashlightDetectMeters: baseAi.flashlightDetectMeters * difficulty.sightMult,
+          },
           dt,
+          {
+            speedMult: difficulty.creatureSpeedMult,
+            viewConeHalfAngleRad: difficulty.viewConeHalfAngleRad,
+            extraAlertnessPerSec: mind.alertnessPerSec,
+          },
         );
         s.creature = aiStep.creature;
         s.lastNoiseDb = aiStep.stimulus.soundEmissionDb;
@@ -1476,6 +1582,8 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
         if (breakerBlackout) sanityDelta -= 0.9;
         if (creatureDist < 7.5 && !s.stealth.isHiding) sanityDelta -= (7.5 - creatureDist) * 1.45;
         else if (s.flashlightOn) sanityDelta += 0.9;
+        // Harder difficulties drain the mind faster (recovery is unchanged).
+        if (sanityDelta < 0) sanityDelta *= difficulty.sanityDrainMult;
         s.sanity = clamp(s.sanity + sanityDelta * dt, 0, 100);
 
         // Trauma shake when creature hunts close
@@ -1537,9 +1645,14 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
             : p08LoadoutRef.current.flashlightTier === 2
               ? 0.82
               : 1.0;
+        // The run's chosen difficulty sets battery drain (instead of the P06 dashboard value).
         const effectiveP06Cfg: P06MissionConfig = {
           ...p06Cfg,
-          flashlightDrainPctPerSec: p06Cfg.flashlightDrainPctPerSec * flashEff,
+          difficulty: 'standard',
+          flashlightDrainPctPerSec:
+            p06Cfg.flashlightDrainPctPerSec * flashEff * difficulty.batteryDrainMult,
+          nvgDrainPctPerSec: p06Cfg.nvgDrainPctPerSec * difficulty.batteryDrainMult,
+          thermalDrainPctPerSec: p06Cfg.thermalDrainPctPerSec * difficulty.batteryDrainMult,
         };
         const nextBatteries = stepToolBatteries(
           s.batteries,
@@ -1581,6 +1694,20 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
           audio.playRescueRevive();
           uiHoldRescueRef.current = false;
         }
+
+        // Evidence scans take time: stay close with the right tool on, or it cancels.
+        if (s.scan) {
+          const clue = s.seededClues.find((c) => c.id === s.scan?.id);
+          const inRange =
+            clue && Math.hypot(s.px - clue.x, s.pz - clue.z) < 2.6 && !s.stealth.isHiding;
+          if (!clue || !inRange || !canReadEvidence(clue.evidenceType, visionRef.current)) {
+            s.scan = null;
+          } else {
+            s.scan.progress += dt / SCAN_DURATION_SEC;
+            if (s.scan.progress >= 1) completeEvidenceScan(clue.id);
+          }
+        }
+        if (s.scanBlocked && s.elapsedSec > s.scanBlocked.untilSec) s.scanBlocked = null;
 
         // P06 Cold-Spot Thermal Imager & Contract Phase Machine (with P09 seasonal temp offset)
         const expEventForTemp =
@@ -1660,7 +1787,7 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
               cluesFound: s.scannedIds.size,
               breakersFlipped: s.flippedBreakers.size,
               teammateRescued: s.downedTeammate.rescued,
-              difficulty: 'standard',
+              difficulty: difficultyRef.current,
             }),
           })
             .then((r) => r.json())
@@ -1707,7 +1834,7 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
               cluesFound: s.scannedIds.size,
               breakersFlipped: s.flippedBreakers.size,
               teammateRescued: s.downedTeammate.rescued,
-              difficulty: 'standard',
+              difficulty: difficultyRef.current,
             }),
           })
             .then((r) => r.json())
@@ -1729,19 +1856,45 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
           const nearBreakerNode = !s.stealth.isHiding
             ? findNearestUnflippedBreaker(s.px, s.pz, s.flippedBreakers, 2.4)
             : null;
+          // Prompt priority: breaker > dying teammate > evidence > hiding spot.
+          const nearDownedRescue =
+            !s.stealth.isHiding &&
+            !nearBreakerNode &&
+            s.downedTeammate.active &&
+            !s.downedTeammate.rescued &&
+            !s.downedTeammate.lost &&
+            downedDist <= 2.4;
           const nearestClue =
-            !s.stealth.isHiding && !nearBreakerNode && emf.nearestUnscannedId && emf.nearestUnscannedDist < 2.6
+            !s.stealth.isHiding &&
+            !nearBreakerNode &&
+            !nearDownedRescue &&
+            emf.nearestUnscannedId &&
+            emf.nearestUnscannedDist < 2.6
               ? s.seededClues.find((c) => c.id === emf.nearestUnscannedId) ?? null
               : null;
           const nearestAnom = nearestClue
             ? `${nearestClue.title} (${nearestClue.evidenceType})`
             : null;
-          const nearDownedRescue =
-            !s.stealth.isHiding &&
-            !nearBreakerNode &&
-            !nearestAnom &&
-            s.downedTeammate.active &&
-            downedDist <= 2.4;
+          const neededTool =
+            nearestClue && !canReadEvidence(nearestClue.evidenceType, visionRef.current)
+              ? toolLabel(requiredToolFor(nearestClue.evidenceType))
+              : s.scanBlocked
+                ? toolLabel(s.scanBlocked.tool)
+                : null;
+          const plan = planObjectives({
+            playerX: s.px,
+            playerZ: s.pz,
+            clues: s.seededClues,
+            scannedIds: s.scannedIds,
+            breakers: BREAKER_SWITCH_NODES,
+            flippedBreakers: s.flippedBreakers,
+            rescue: s.downedTeammate,
+            exitZ: -28.6,
+          });
+          const target = plan.target;
+          const targetBearingDeg = target
+            ? Math.round((relativeBearing(s.px, s.pz, s.yaw, target.x, target.z) * 180) / Math.PI / 5) * 5
+            : null;
           const nearHide =
             !s.stealth.isHiding && !nearBreakerNode && !nearestAnom && !nearDownedRescue
               ? findNearestHidingSpot(s.px, s.pz, 2.2)?.label ?? null
@@ -1805,6 +1958,14 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
                   : voiceSample.channelMode === 'proximity_clear'
                     ? `PROX · CLEAR (${voiceSample.distanceMeters.toFixed(0)}m)`
                     : 'PROX · OUT OF RANGE',
+            scanProgressPct: s.scan ? Math.min(100, Math.round(s.scan.progress * 100)) : null,
+            scanNeedsTool: neededTool,
+            batteryCells: s.batteryCells,
+            sanityWarning: s.sanity < SANITY_WARNING_THRESHOLD,
+            objectivesJson: JSON.stringify(plan.items),
+            targetBearingDeg,
+            targetLabel: target?.label ?? null,
+            targetDistM: target ? Math.round(Math.hypot(target.x - s.px, target.z - s.pz)) : null,
           };
           if (!isSameHudSnapshot(hudRef.current, nextHud)) {
             setHud(nextHud);
@@ -1980,11 +2141,36 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
               <line x1="0" y1="78" x2="340" y2="78" stroke="#2B303A" strokeWidth="1" />
             </svg>
 
-            <p className="text-sm md:text-base text-[#C4C7CE] max-w-md leading-relaxed">
-              Abandoned Asylum 30-metre benchmark wing. Scan 3 paranormal anomalies across Rooms 101–103, evade the stalking entity, and reach the far exit doors.
+            <p className="text-sm text-[#C4C7CE] max-w-md leading-relaxed short:text-xs short:leading-snug">
+              Record evidence in Rooms 101–103 — each needs the right tool (EMF, Thermal or Night
+              Vision). Restore both breakers to unseal the exit. BRAVO-2 is bleeding out in 102.
+              The thing in the corridor hunts by sound, light and sight.
             </p>
 
-            <div className="mt-6 flex flex-wrap items-center gap-3">
+            {/* Difficulty */}
+            <div className="mt-4 short:mt-2" role="radiogroup" aria-label="Difficulty">
+              <div className="flex flex-wrap gap-1.5">
+                {DIFFICULTIES.map((d) => (
+                  <button
+                    key={d.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={difficultyId === d.id}
+                    onClick={() => setDifficultyId(d.id)}
+                    className={`px-3 py-1.5 text-xs font-medium border cursor-pointer whitespace-nowrap ${
+                      difficultyId === d.id
+                        ? 'bg-[#2A2418] border-[#D99B43] text-[#F2D399]'
+                        : 'bg-[#12151B]/90 border-[#2C313B] text-[#C4C8D0] hover:border-[#555E6E]'
+                    }`}
+                  >
+                    {d.label}
+                  </button>
+                ))}
+              </div>
+              <p className="mt-1.5 text-xs text-[#9AA1AC] font-mono">{getDifficulty(difficultyId).blurb}</p>
+            </div>
+
+            <div className="mt-6 flex flex-wrap items-center gap-3 short:mt-3">
               <button
                 type="button"
                 data-start="true"
@@ -1992,7 +2178,7 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
                 className="inline-flex items-center gap-2.5 px-6 py-3 text-sm font-semibold bg-[#D99B43] text-[#090A0C] hover:bg-[#E5AD5D] transition-colors whitespace-nowrap cursor-pointer"
               >
                 <Play className="w-4 h-4 fill-current" />
-                Start Benchmark Run
+                Start Contract
               </button>
               <button
                 type="button"
@@ -2004,8 +2190,10 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
             </div>
           </div>
 
-          <div className="text-xs text-[#9AA1AC] font-mono">
-            WASD / Arrows Move · Mouse Drag or Q/E Look · F Flashlight · E Scan · C Crouch · Shift Sprint · Esc Pause
+          <div className="text-xs text-[#9AA1AC] font-mono short:hidden">
+            {deviceProfile.isTouch
+              ? 'Left stick move · Drag to look · Use: scan, flip, hide (hold to stabilise) · NVG / Therm read evidence'
+              : 'WASD move · Drag or Q / ← → look · E use (hold to stabilise) · F light · N night vision · T thermal · B cell · C crouch · Shift sprint · Esc pause'}
           </div>
         </div>
       )}
@@ -2048,6 +2236,83 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
             )
           )}
 
+          {/* Landscape-only game: browsers that refuse the orientation lock get a rotate prompt. */}
+          {deviceProfile.isTouch && (
+            <div
+              className="pointer-events-auto fixed inset-0 z-50 hidden portrait:flex flex-col items-center justify-center gap-3 bg-[#090A0C]/96 text-center px-8"
+              data-testid="rotate-prompt"
+            >
+              <svg width="56" height="56" viewBox="0 0 56 56" aria-hidden="true">
+                <rect x="18" y="6" width="20" height="36" rx="3" fill="none" stroke="#D99B43" strokeWidth="2" />
+                <path d="M10 46 A20 20 0 0 0 46 46" fill="none" stroke="#8E95A1" strokeWidth="2" />
+                <path d="M46 46 l-5 -1 l3 -4" fill="none" stroke="#8E95A1" strokeWidth="2" />
+              </svg>
+              <p className="font-display text-xl text-[#F0EDE6]">Turn your phone sideways</p>
+              <p className="text-xs text-[#9AA1AC] font-mono">The Forgotten plays in landscape.</p>
+            </div>
+          )}
+
+          {/* Direction marker to the next objective */}
+          {hud.targetBearingDeg !== null && hud.targetLabel && !hud.isHiding && (
+            <div
+              className="fixed top-16 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 bg-[#0B0D10]/80 border border-[#2A303C] px-2.5 py-1 font-mono text-[11px] text-[#E6E4DF] whitespace-nowrap short:top-[3.5rem]"
+              data-testid="objective-direction"
+              aria-label={`Next: ${hud.targetLabel}, ${hud.targetDistM} metres`}
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 14 14"
+                aria-hidden="true"
+                style={{ transform: `rotate(${hud.targetBearingDeg}deg)` }}
+              >
+                <path d="M7 1 L12 12 L7 9.2 L2 12 Z" fill="#D99B43" />
+              </svg>
+              <span>{hud.targetLabel}</span>
+              <span className="text-[#9AA1AC] tabular-nums">{hud.targetDistM} m</span>
+            </div>
+          )}
+
+          {/* Objective checklist */}
+          {objectives.length > 0 && (
+            <div
+              className="fixed top-16 right-4 z-20 bg-[#0B0D10]/82 border border-[#242830] px-3 py-2 min-w-[190px] font-mono text-[11px] origin-top-right short:top-[3.75rem] short:right-2 short:scale-[0.85]"
+              data-testid="objective-list"
+            >
+              <div className="text-[10px] uppercase tracking-[0.14em] text-[#8E95A1] mb-1">
+                Contract · {getDifficulty(difficultyId).label}
+              </div>
+              <ul className="space-y-0.5">
+                {objectives.map((o) => (
+                  <li
+                    key={o.id}
+                    className={`flex items-center gap-1.5 ${
+                      o.done
+                        ? 'text-[#6AB882]'
+                        : o.failed
+                          ? 'text-[#D65A4E] line-through'
+                          : o.id === 'exit' && o.label === 'Exit sealed'
+                            ? 'text-[#7C838F]'
+                            : 'text-[#E6E4DF]'
+                    }`}
+                  >
+                    <span aria-hidden="true">{o.done ? '✓' : o.failed ? '✕' : '○'}</span>
+                    <span>{o.label}</span>
+                    {o.optional && !o.done && !o.failed && (
+                      <span className="text-[#8E95A1]">· optional</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+              <div className="mt-1 pt-1 border-t border-[#1D2129] text-[#9AA1AC]">
+                Cells {hud.batteryCells}
+                {hud.sanityWarning && (
+                  <span className="block text-[#D65A4E]">Your mind is slipping — it can hear you</span>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Center Subtle Reticle + Contextual Breaker / Rescue / Clue / Stealth Prompt */}
           <div className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 flex flex-col items-center z-20">
             {!hud.isHiding && (
@@ -2079,16 +2344,36 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
                 onClick={triggerEvidenceScan}
                 className="pointer-events-auto mt-3 px-3 py-1.5 text-xs font-medium bg-[#0B0D10]/92 border border-[#D99B43] text-[#F5EFE4] whitespace-nowrap cursor-pointer"
               >
-                Press E · Flip {hud.nearBreakerLabel}
+                {deviceProfile.isTouch ? 'Tap Use' : 'Press E'} · Flip {hud.nearBreakerLabel}
               </button>
             )}
-            {!hud.nearBreakerLabel && hud.canScanLabel && (
+            {!hud.nearBreakerLabel && hud.scanProgressPct !== null && (
+              <div className="mt-3 bg-[#0B0D10]/94 border border-[#D99B43] px-3.5 py-2 min-w-[230px]">
+                <div className="flex items-center justify-between text-xs font-mono text-[#F2D399] tabular-nums">
+                  <span>Recording evidence… stay close</span>
+                  <span>{hud.scanProgressPct}%</span>
+                </div>
+                <div className="mt-1.5 h-1.5 w-full bg-[#1C2027]">
+                  <div className="h-full bg-[#D99B43]" style={{ width: `${hud.scanProgressPct}%` }} />
+                </div>
+              </div>
+            )}
+            {!hud.nearBreakerLabel && hud.scanProgressPct === null && hud.canScanLabel && hud.scanNeedsTool && (
+              <div className="mt-3 px-3 py-1.5 text-xs font-medium bg-[#0B0D10]/92 border border-[#8C7CE0] text-[#E2DCFF] whitespace-nowrap">
+                {hud.canScanLabel} · needs {hud.scanNeedsTool} (
+                {hud.scanNeedsTool === 'Thermal'
+                  ? deviceProfile.isTouch ? 'tap Therm' : 'press T'
+                  : deviceProfile.isTouch ? 'tap NVG' : 'press N'}
+                )
+              </div>
+            )}
+            {!hud.nearBreakerLabel && hud.scanProgressPct === null && hud.canScanLabel && !hud.scanNeedsTool && (
               <button
                 type="button"
                 onClick={triggerEvidenceScan}
                 className="pointer-events-auto mt-3 px-3 py-1.5 text-xs font-medium bg-[#0B0D10]/90 border border-[#D99B43] text-[#F5EFE4] whitespace-nowrap cursor-pointer"
               >
-                Press E to scan · {hud.canScanLabel}
+                {deviceProfile.isTouch ? 'Tap Use' : 'Press E'} to scan · {hud.canScanLabel}
               </button>
             )}
             {!hud.nearBreakerLabel && !hud.canScanLabel && hud.nearDownedRescue && (
@@ -2102,7 +2387,7 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
                 >
                   <span className="inline-flex items-center gap-1.5">
                     <HeartPulse className="w-3.5 h-3.5 text-[#6AB882]" />
-                    Hold E · Stabilize {hud.downedCallsign}
+                    {deviceProfile.isTouch ? 'Hold Use' : 'Hold E'} · Stabilize {hud.downedCallsign}
                   </span>
                   <span className="tabular-nums">{hud.downedRescuePct}%</span>
                 </button>
@@ -2123,7 +2408,7 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
                   onClick={triggerEvidenceScan}
                   className="pointer-events-auto mt-3 px-3 py-1.5 text-xs font-medium bg-[#0B0D10]/90 border border-[#6AB882] text-[#E6F4EB] whitespace-nowrap cursor-pointer"
                 >
-                  Press E to hide · {hud.nearHidingLabel}
+                  {deviceProfile.isTouch ? 'Tap Use' : 'Press E'} to hide · {hud.nearHidingLabel}
                 </button>
               )}
           </div>
@@ -2542,31 +2827,89 @@ export const CorridorBenchmarkView: React.FC<CorridorBenchmarkViewProps> = ({
                     Right
                   </button>
                 </div>
-                <div className="grid grid-cols-2 gap-1.5 bg-[#0B0D10]/82 border border-[#2A303C] p-1.5">
+                {/* Tools and movement */}
+                <div className="grid grid-cols-3 gap-1.5 bg-[#0B0D10]/82 border border-[#2A303C] p-1.5">
                   <button
                     type="button"
                     onClick={toggleFlashlight}
-                    className="w-12 h-11 bg-[#181C23] border border-[#2E3440] text-[11px] font-mono text-[#E6E4DF] cursor-pointer"
+                    aria-pressed={hud.flashlightOn}
+                    className={`w-12 h-11 border text-[11px] font-mono cursor-pointer ${
+                      hud.flashlightOn
+                        ? 'bg-[#2A2418] border-[#D99B43] text-[#F2D399]'
+                        : 'bg-[#181C23] border-[#2E3440] text-[#E6E4DF]'
+                    }`}
                   >
                     Light
                   </button>
                   <button
                     type="button"
-                    onClick={triggerEvidenceScan}
-                    className="w-12 h-11 bg-[#181C23] border border-[#D99B43]/70 text-[11px] font-mono text-[#F2D399] cursor-pointer"
+                    onClick={() => toggleVisionTool('nvg')}
+                    aria-pressed={visionMode === 'nvg'}
+                    className={`w-12 h-11 border text-[11px] font-mono cursor-pointer ${
+                      visionMode === 'nvg'
+                        ? 'bg-[#16261B] border-[#6AB882] text-[#BFF0CC]'
+                        : 'bg-[#181C23] border-[#2E3440] text-[#E6E4DF]'
+                    }`}
                   >
-                    Scan
+                    NVG
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => toggleVisionTool('thermal')}
+                    aria-pressed={visionMode === 'thermal'}
+                    className={`w-12 h-11 border text-[11px] font-mono cursor-pointer ${
+                      visionMode === 'thermal'
+                        ? 'bg-[#1C1830] border-[#8C7CE0] text-[#D6CEFF]'
+                        : 'bg-[#181C23] border-[#2E3440] text-[#E6E4DF]'
+                    }`}
+                  >
+                    Therm
+                  </button>
+                  <button
+                    type="button"
+                    onClick={rechargeSupplyCells}
+                    disabled={hud.batteryCells <= 0}
+                    className="w-12 h-11 bg-[#181C23] border border-[#2E3440] text-[11px] font-mono text-[#E6E4DF] cursor-pointer disabled:opacity-40"
+                    aria-label={`Use spare battery cell, ${hud.batteryCells} left`}
+                  >
+                    Cell {hud.batteryCells}
                   </button>
                   <button
                     type="button"
                     onClick={() => {
                       simRef.current.isCrouching = !simRef.current.isCrouching;
                     }}
-                    className="col-span-2 h-9 bg-[#181C23] border border-[#2E3440] text-[11px] font-mono text-[#C4C8D0] cursor-pointer"
+                    className="w-12 h-11 bg-[#181C23] border border-[#2E3440] text-[11px] font-mono text-[#C4C8D0] cursor-pointer"
                   >
                     {hud.isCrouching ? 'Stand' : 'Crouch'}
                   </button>
+                  <button
+                    type="button"
+                    onPointerDown={() => (touchSprintRef.current = true)}
+                    onPointerUp={() => (touchSprintRef.current = false)}
+                    onPointerLeave={() => (touchSprintRef.current = false)}
+                    onPointerCancel={() => (touchSprintRef.current = false)}
+                    className="w-12 h-11 bg-[#181C23] border border-[#2E3440] text-[11px] font-mono text-[#E6E4DF] cursor-pointer active:bg-[#2A2418]"
+                    aria-label="Sprint (hold)"
+                  >
+                    Sprint
+                  </button>
                 </div>
+                {/* Primary action: tap to scan / flip / hide / exit, hold to stabilise a teammate */}
+                <button
+                  type="button"
+                  onPointerDown={() => {
+                    triggerEvidenceScan();
+                    uiHoldRescueRef.current = true;
+                  }}
+                  onPointerUp={() => (uiHoldRescueRef.current = false)}
+                  onPointerLeave={() => (uiHoldRescueRef.current = false)}
+                  onPointerCancel={() => (uiHoldRescueRef.current = false)}
+                  className="w-[4.5rem] h-[4.5rem] rounded-full bg-[#2A2418] border-2 border-[#D99B43] text-sm font-mono font-semibold text-[#F2D399] cursor-pointer active:bg-[#3A311F] shrink-0"
+                  aria-label="Use: scan, flip, hide or exit; hold to stabilise a teammate"
+                >
+                  Use
+                </button>
               </div>
             </div>
           )}
