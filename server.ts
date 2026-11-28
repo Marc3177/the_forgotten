@@ -6,7 +6,16 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import pg from 'pg';
 import { WebSocketServer, WebSocket } from 'ws';
+import {
+  captureError,
+  flushMonitoring,
+  initMonitoring,
+  readMonitoringConfig,
+  sentryIngestOrigin,
+} from './src/server/monitoring.ts';
+import { PostgresSandboxPersistence } from './src/server/sandboxPersistence.ts';
 import {
   MultiplayerRoomManager,
   sanitizeRoomCode,
@@ -59,6 +68,42 @@ const WS_MSGS_PER_SEC = 60; // client sends 30 Hz movement plus pings and action
 const WS_MSG_BURST = 120;
 const WS_MAX_DROPPED_BEFORE_CLOSE = 600;
 const SHUTDOWN_GRACE_MS = 8_000;
+const SANDBOX_FLUSH_INTERVAL_MS = 5_000;
+const SANDBOX_RETENTION_DAYS = 90;
+
+const MONITORING = readMonitoringConfig(IS_PROD);
+initMonitoring(MONITORING);
+const SENTRY_ORIGIN = sentryIngestOrigin(MONITORING.dsn);
+
+type PersistenceStatus = 'memory' | 'postgres' | 'unavailable';
+
+/** Connects to Postgres when DATABASE_URL is set; otherwise sandboxes stay in memory. */
+async function connectPersistence(): Promise<{
+  persistence: PostgresSandboxPersistence | null;
+  pool: pg.Pool | null;
+  status: PersistenceStatus;
+}> {
+  const url = process.env.DATABASE_URL?.trim();
+  if (!url) return { persistence: null, pool: null, status: 'memory' };
+  const pool = new pg.Pool({
+    connectionString: url,
+    max: 5,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 10_000,
+  });
+  pool.on('error', (err) => captureError(err, 'postgres-pool'));
+  const persistence = new PostgresSandboxPersistence(pool);
+  try {
+    await persistence.init();
+    console.log('[The Forgotten] visitor progress is stored in Postgres');
+    return { persistence, pool, status: 'postgres' };
+  } catch (err) {
+    // Keep serving in memory rather than crash-looping on a database outage.
+    captureError(err, 'postgres-init');
+    await pool.end().catch(() => undefined);
+    return { persistence: null, pool: null, status: 'unavailable' };
+  }
+}
 
 interface ClientMeta {
   ws: WebSocket;
@@ -115,7 +160,11 @@ async function startServer() {
   if (TRUST_PROXY) app.set('trust proxy', 1);
 
   const roomManager = new MultiplayerRoomManager();
-  const sandboxes = new SessionSandboxStore();
+  const db = await connectPersistence();
+  const sandboxes = new SessionSandboxStore({
+    persistence: db.persistence,
+    onError: (err, context) => captureError(err, `sandbox ${context}`),
+  });
   const clients = new Set<ClientMeta>();
   const socketsPerIp = new ConnectionCounter(MAX_SOCKETS_PER_IP);
   // Which owner (session cookie, or a per-socket key) holds each room slot.
@@ -146,7 +195,7 @@ async function startServer() {
             fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
             imgSrc: ["'self'", 'data:', 'blob:'],
             mediaSrc: ["'self'", 'data:', 'blob:'],
-            connectSrc: ["'self'", 'ws:', 'wss:'],
+            connectSrc: ["'self'", 'ws:', 'wss:', ...(SENTRY_ORIGIN ? [SENTRY_ORIGIN] : [])],
             workerSrc: ["'self'", 'blob:'],
             objectSrc: ["'none'"],
             frameAncestors: ["'none'"],
@@ -168,6 +217,8 @@ async function startServer() {
       uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),
       activeRooms: roomManager.roomCount(),
       connectedSockets: clients.size,
+      persistence: db.status,
+      pendingWrites: sandboxes.pendingWrites,
     });
   });
 
@@ -201,6 +252,25 @@ async function startServer() {
   );
 
   const sb = (res: Response): VisitorSandbox => sandboxes.get(res.locals.sessionId as string);
+
+  // Public client settings (the Sentry browser DSN is designed to be public).
+  app.get('/api/config', (_req, res) => {
+    res.json({
+      sentryDsn: MONITORING.dsn,
+      environment: MONITORING.environment,
+      release: MONITORING.release,
+    });
+  });
+
+  // Load the visitor's saved sandbox before the route runs, and queue a save
+  // after any request that may have changed it.
+  app.use(['/api/p07', '/api/p08', '/api/p09', '/api/p10', '/api/p11'], (req, res, next) => {
+    const sessionId = res.locals.sessionId as string;
+    if (req.method !== 'GET') {
+      res.on('finish', () => sandboxes.markDirty(sessionId));
+    }
+    sandboxes.ensureLoaded(sessionId).then(() => next(), next);
+  });
 
   // ---- P04 dedicated server status --------------------------------------------
 
@@ -516,7 +586,7 @@ async function startServer() {
       typeof err === 'object' && err !== null && 'status' in err && typeof err.status === 'number'
         ? err.status
         : 500;
-    if (status >= 500) console.error('[http] unhandled error', err);
+    if (status >= 500) captureError(err, 'http');
     if (res.headersSent) return;
     res.status(status).json({ ok: false, error: status >= 500 ? 'INTERNAL_ERROR' : 'BAD_REQUEST' });
   });
@@ -778,7 +848,7 @@ async function startServer() {
           broadcastToRoom(roomCode, { type: 'room:tick', snapshot });
         }
       } catch (err) {
-        console.error(`[tick] room ${roomCode} failed`, err);
+        captureError(err, 'tick', { roomCode });
       }
     }
   }, 33);
@@ -793,6 +863,18 @@ async function startServer() {
     }
     sandboxes.sweep(nowMs);
   }, 60_000);
+
+  // Save changed visitor sandboxes in small batches, and drop long-idle rows daily.
+  const flushTimer = setInterval(() => {
+    void sandboxes.flush();
+  }, SANDBOX_FLUSH_INTERVAL_MS);
+  const pruneSavedSandboxes = () => {
+    db.persistence
+      ?.pruneOlderThan(SANDBOX_RETENTION_DAYS)
+      .catch((err) => captureError(err, 'postgres-prune'));
+  };
+  const pruneTimer = setInterval(pruneSavedSandboxes, 24 * 60 * 60 * 1000);
+  setTimeout(pruneSavedSandboxes, 60_000).unref();
 
   // Detect dead sockets (mobile clients often vanish without a close frame).
   const alive = new WeakSet<WebSocket>();
@@ -823,16 +905,34 @@ async function startServer() {
     clearInterval(tickTimer);
     clearInterval(sweepTimer);
     clearInterval(heartbeatTimer);
+    clearInterval(flushTimer);
+    clearInterval(pruneTimer);
     for (const c of clients) c.ws.close(1001, 'server restarting');
-    server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), SHUTDOWN_GRACE_MS).unref();
+    // Save unsent progress before exiting.
+    void (async () => {
+      await sandboxes.flush().catch((err) => captureError(err, 'shutdown-flush'));
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await db.pool?.end().catch(() => undefined);
+      await flushMonitoring();
+      process.exit(0);
+    })();
   };
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 process.on('unhandledRejection', (reason) => {
-  console.error('[process] unhandled rejection', reason);
+  captureError(reason, 'unhandled-rejection');
 });
 
-void startServer();
+process.on('uncaughtException', (err) => {
+  captureError(err, 'uncaught-exception');
+  // State may be corrupt; report, then let the platform restart the process.
+  void flushMonitoring().finally(() => process.exit(1));
+});
+
+startServer().catch((err) => {
+  captureError(err, 'startup');
+  void flushMonitoring().finally(() => process.exit(1));
+});

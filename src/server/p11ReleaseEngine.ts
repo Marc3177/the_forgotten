@@ -10,6 +10,7 @@ import {
   type PlayTrackId,
   type RegionalClusterPool,
 } from '../data/p11ReleaseData.ts';
+import { applyFields, pickFields } from './stateCodec.ts';
 
 const ALLOWED_COMPLIANCE_IDS = new Set<PlayComplianceId>(
   PLAY_COMPLIANCE_SPECS.map((c) => c.id),
@@ -69,6 +70,19 @@ function buildRegionalPools(
 
   return { pools, totalNodes: pools.reduce((s, p) => s + p.activeNodes, 0) };
 }
+
+const RELEASE_STATE_KEYS = [
+  'activeTrack',
+  'rolloutPercentage',
+  'complianceVerified',
+  'currentConcurrentPlayers',
+  'totalActiveNodes',
+  'clusterPools',
+  'autoscaleVerified',
+  'incidentDrillVerified',
+  'incidentHistory',
+  'launchedAtIso',
+] as const;
 
 export class ReleaseLaunchManager {
   private readonly appVersionName = '1.0.0-release';
@@ -247,6 +261,14 @@ export class ReleaseLaunchManager {
     this.incidentHistory = [record, ...this.incidentHistory].slice(0, 8);
     this.incidentDrillVerified = true;
     return { ok: true, record };
+  }
+
+  public exportState(): Record<string, unknown> {
+    return pickFields(this, RELEASE_STATE_KEYS);
+  }
+
+  public importState(data: unknown): void {
+    applyFields(this, data, RELEASE_STATE_KEYS);
   }
 
   public reset(): void {

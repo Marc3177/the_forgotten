@@ -41,7 +41,7 @@ test('visitor sandboxes are isolated from each other', () => {
 });
 
 test('sandbox store evicts least recently used and idle sessions', () => {
-  const store = new SessionSandboxStore(2, 1000);
+  const store = new SessionSandboxStore({ maxSessions: 2, idleTtlMs: 1000 });
   store.get('one', 0);
   store.get('two', 0);
   store.get('one', 10); // touch: "two" is now oldest

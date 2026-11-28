@@ -13,6 +13,7 @@ import { MultiplayerRoomManager } from './multiplayerRoomEngine.ts';
 import { SocialHubManager } from './p07SocialEngine.ts';
 import { ProgressionManager } from './p08ProgressionEngine.ts';
 import { ExpansionContentManager } from './p09ExpansionEngine.ts';
+import { applyFields, pickFields } from './stateCodec.ts';
 
 const ALLOWED_NODE_IDS = new Set<DedicatedNodeId>([
   'node-ap-01',
@@ -21,7 +22,22 @@ const ALLOWED_NODE_IDS = new Set<DedicatedNodeId>([
   'node-us-01',
 ]);
 
-const ALLOWED_ROLLBACK_REASONS = new Set<string>(ROLLBACK_REASON_OPTIONS.map((r) => r.id));
+const HARDENING_STATE_KEYS = [
+  'currentRelease',
+  'rollbackRelease',
+  'crashFreeSessionRatePct',
+  'totalSoakSessionsSampled',
+  'auditRunCount',
+  'loadRunCount',
+  'probes',
+  'nodes',
+  'lastLoadReport',
+  'rollbackHistory',
+  'drainDrillVerified',
+  'rollbackDrillVerified',
+] as const;
+
+const ALLOWED_ROLLBACK_REASONS =new Set<string>(ROLLBACK_REASON_OPTIONS.map((r) => r.id));
 
 function createInitialProbes(): SecurityProbeResult[] {
   return [
@@ -552,6 +568,14 @@ export class ProductionHardeningManager {
 
     this.rollbackHistory = [record, ...this.rollbackHistory].slice(0, 8);
     return { ok: true, record };
+  }
+
+  public exportState(): Record<string, unknown> {
+    return pickFields(this, HARDENING_STATE_KEYS);
+  }
+
+  public importState(data: unknown): void {
+    applyFields(this, data, HARDENING_STATE_KEYS);
   }
 
   public reset(): void {

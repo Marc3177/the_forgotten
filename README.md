@@ -39,9 +39,32 @@ npm test
   (10/min for the CPU-heavy drills), 16 KB JSON bodies, `/healthz` health check,
   graceful drain on SIGTERM.
 
-All state is in memory, so it resets when the instance restarts and does **not**
-work across multiple instances. Keep Cloud Run at one instance until rooms move
-to a shared store (e.g. Redis).
+### Saved progress (optional, `DATABASE_URL`)
+
+With a Postgres connection string set, each visitor's dashboard sandbox is saved
+(one JSONB row per session, written within ~5 s of a change and on shutdown) and
+restored after restarts and redeploys. Rows idle for 90 days are deleted. If the
+database is unreachable the server keeps running in memory and `/healthz` shows
+`"persistence":"unavailable"`. A free [Neon](https://neon.tech) database works.
+
+Live match rooms are deliberately **not** saved: a restart disconnects every
+player anyway, and clients start a fresh room when they reconnect.
+
+### Error tracking (optional, `SENTRY_DSN`)
+
+With a Sentry DSN set, server errors (HTTP, tick loop, crashes, database failures)
+and browser errors are reported to Sentry. Cookies and user details are not sent.
+The browser SDK is only downloaded when a DSN is configured.
+
+### Uptime
+
+[.github/workflows/uptime.yml](.github/workflows/uptime.yml) checks `/healthz` every
+10 minutes; GitHub emails you when a run fails. Set the repo variable
+`HEALTHCHECK_URL` to point it elsewhere. GitHub may delay scheduled runs, so for
+alerts within minutes add a free [UptimeRobot](https://uptimerobot.com) monitor too.
+
+Rooms are in memory and do **not** work across multiple instances. Keep one
+instance until rooms move to a shared store (e.g. Redis).
 
 ## Deploy to Render (free, no card)
 

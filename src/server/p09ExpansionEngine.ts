@@ -7,6 +7,7 @@ import {
   type SeasonalEventId,
   type ServerBundleRuntimeState,
 } from '../data/p09ExpansionData.ts';
+import { applyFields, pickFields } from './stateCodec.ts';
 
 const ALLOWED_MAP_IDS = new Set<ExpansionMapId>(ADDRESSABLE_BUNDLES.map((b) => b.id));
 const ALLOWED_EVENT_IDS = new Set<SeasonalEventId>(SEASONAL_EVENTS.map((e) => e.id));
@@ -24,6 +25,27 @@ export class ExpansionContentManager {
 
   constructor() {
     this.reset();
+  }
+
+  public exportState(): Record<string, unknown> {
+    return {
+      ...pickFields(this, ['activeEventId', 'totalStreamsCompleted']),
+      bundles: Array.from(this.bundles.values()),
+    };
+  }
+
+  public importState(data: unknown): void {
+    applyFields(this, data, ['activeEventId', 'totalStreamsCompleted']);
+    const stored = (data as { bundles?: unknown } | null)?.bundles;
+    if (!Array.isArray(stored)) return;
+    for (const entry of stored) {
+      const id = (entry as { id?: unknown } | null)?.id;
+      const current = typeof id === 'string' ? this.bundles.get(id as ExpansionMapId) : undefined;
+      if (current && typeof entry === 'object') {
+        // Only runtime flags are restored; catalog facts (size, hash, tier) stay canonical.
+        applyFields(current, entry, ['mounted', 'verified', 'mountedAt']);
+      }
+    }
   }
 
   public reset(): void {

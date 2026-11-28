@@ -131,6 +131,31 @@ function createDefaultState(): PersistedP08State {
   };
 }
 
+/** Validates stored progression state and fills in fields added since it was saved. */
+function normalizePersistedState(raw: unknown): PersistedP08State | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const parsed = raw as Partial<PersistedP08State>;
+  if (
+    typeof parsed.totalXp !== 'number' ||
+    typeof parsed.creditsBalance !== 'number' ||
+    !Array.isArray(parsed.ledger) ||
+    !Array.isArray(parsed.settledKeys)
+  ) {
+    return null;
+  }
+  const fallback = createDefaultState();
+  return {
+    ...fallback,
+    ...parsed,
+    equipmentTiers: { ...fallback.equipmentTiers, ...parsed.equipmentTiers },
+    equippedCosmetics: { ...fallback.equippedCosmetics, ...parsed.equippedCosmetics },
+    dailyContracts:
+      Array.isArray(parsed.dailyContracts) && parsed.dailyContracts.length > 0
+        ? parsed.dailyContracts
+        : fallback.dailyContracts,
+  };
+}
+
 export class ProgressionManager {
   private state: PersistedP08State;
   private readonly config: P08ProgressionConfig;
@@ -158,26 +183,8 @@ export class ProgressionManager {
         fs.mkdirSync(baseDir, { recursive: true });
       }
       if (fs.existsSync(filePath)) {
-        const raw = fs.readFileSync(filePath, 'utf8');
-        const parsed = JSON.parse(raw) as Partial<PersistedP08State>;
-        if (
-          typeof parsed.totalXp === 'number' &&
-          typeof parsed.creditsBalance === 'number' &&
-          Array.isArray(parsed.ledger) &&
-          Array.isArray(parsed.settledKeys)
-        ) {
-          const fallback = createDefaultState();
-          return {
-            ...fallback,
-            ...parsed,
-            equipmentTiers: { ...fallback.equipmentTiers, ...parsed.equipmentTiers },
-            equippedCosmetics: { ...fallback.equippedCosmetics, ...parsed.equippedCosmetics },
-            dailyContracts:
-              Array.isArray(parsed.dailyContracts) && parsed.dailyContracts.length > 0
-                ? parsed.dailyContracts
-                : fallback.dailyContracts,
-          };
-        }
+        const restored = normalizePersistedState(JSON.parse(fs.readFileSync(filePath, 'utf8')));
+        if (restored) return restored;
       }
     } catch {
       // Fallback safely to fresh state if file is unreadable
@@ -590,6 +597,15 @@ export class ProgressionManager {
     this.evaluateAchievements();
     this.saveToDisk();
     return { ok: true, creditsAwarded: dc.rewardCredits, xpAwarded: dc.rewardXp };
+  }
+
+  public exportState(): Record<string, unknown> {
+    return { state: this.state };
+  }
+
+  public importState(data: unknown): void {
+    const restored = normalizePersistedState((data as { state?: unknown } | null)?.state);
+    if (restored) this.state = restored;
   }
 
   public reset(): void {

@@ -18,3 +18,10 @@ services:
       # Render is fronted by Cloudflare, which sets the real client IP here.
       - key: CLIENT_IP_HEADER
         value: cf-connecting-ip
+      # Optional. Postgres connection string (e.g. a free Neon database) so
+      # visitor progress survives restarts. Without it, state stays in memory.
+      - key: DATABASE_URL
+        sync: false
+      # Optional. Sentry project DSN to report server and browser errors.
+      - key: SENTRY_DSN
+        sync: false

@@ -10,6 +10,7 @@ import type {
   SocialHubSnapshot,
   VoiceRegionId,
 } from '../data/p07SocialData.ts';
+import { applyFields, pickFields } from './stateCodec.ts';
 
 const VALID_REGIONS = new Set<VoiceRegionId>(['ap-south-1', 'eu-central-1', 'us-east-1']);
 const VALID_DIFFICULTIES = new Set<'standard' | 'nightmare' | 'insanity'>([
@@ -42,6 +43,8 @@ export function generatePrivateRoomCode(): string {
  * Authoritative server-side Social, Party, Matchmaking Queue, and Moderation Enforcement engine.
  * Models the PostgreSQL (Friends, Parties, Reports, Bans) + Redis matchmaking queue contracts.
  */
+const SOCIAL_STATE_KEYS = ['friends', 'party', 'matchmaking', 'reports', 'bans'] as const;
+
 export class SocialHubManager {
   private readonly localPlayerId = 'usr_alpha_1';
   private readonly localCallsign = 'ALPHA-1';
@@ -415,6 +418,14 @@ export class SocialHubManager {
       if (b.scope === 'account_ban') return true;
       return b.scope === scope;
     });
+  }
+
+  public exportState(): Record<string, unknown> {
+    return pickFields(this, SOCIAL_STATE_KEYS);
+  }
+
+  public importState(data: unknown): void {
+    applyFields(this, data, SOCIAL_STATE_KEYS);
   }
 
   public reset(): void {

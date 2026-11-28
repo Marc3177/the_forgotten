@@ -1,0 +1,24 @@
+name: Uptime
+
+# Checks the live site every 10 minutes. A failed run means the site is down;
+# GitHub emails the repo owner about failed scheduled runs. The pings also keep
+# Render's free instance from sleeping, though GitHub may delay scheduled runs.
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+jobs:
+  healthz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      HEALTHCHECK_URL: ${{ vars.HEALTHCHECK_URL || 'https://the-forgotten-autx.onrender.com/healthz' }}
+    steps:
+      - name: Check /healthz
+        run: |
+          # A sleeping free instance can take ~1 minute to wake, so allow retries.
+          body=$(curl --silent --show-error --fail --max-time 90 \
+            --retry 3 --retry-delay 10 --retry-all-errors "$HEALTHCHECK_URL")
+          echo "$body"
+          echo "$body" | grep -q '"status":"ok"'
